@@ -196,7 +196,7 @@ kubectl -n sao-golden exec deploy/sao-golden-app -c app -- python scripts/setup_
 kubectl -n sao-golden exec deploy/sao-golden-app -c app -- python experiments/create_galileo_dataset.py healthcare
 ```
 
-在 Console 的 Log Stream 上启用 Luna（SLM）指标（见 README 3.5），并核对 Control 列表。
+在 Console 的 Log Stream 上启用 Luna（SLM）指标（见 README 3.5），并核对 Control 列表：`block-output-pii`、`block-prompt-injection` 的 Step types 为 Trace，`block-harmful-sql` 为 Tool。AO 升级到 galileo-stack 1.1.565 及以后，PII / Prompt Injection 这类护栏 Control 只能作用于 Trace 步骤；已有的 LLM 步骤版本用新镜像再执行一次上面第一条命令即被覆盖（不带 `--bindings-only`）。
 
 ## 5. 日常启停
 
@@ -257,8 +257,10 @@ PostgreSQL 中只有可重建的合成数据（演示状态在 AO 中），不�
 | Pod 内预检 AO 地址失败 / TLS 错误 | `kubectl -n sao-golden get cm ao-internal-ca`；Pod 环境变量 `SSL_CERT_FILE`；AO 服务名与端口是否变化（`kubectl -n galileo get svc api ingest-service agent-control`，只读）→ 改 `secrets.toml` 后重跑第 4.2 节第 2、3 步 |
 | Trace 没写入 | Pod 内 `check_demo.py --in-cluster --live` 的 “SDK uses the native ingest door”；`kubectl -n galileo logs deploy/ingest-service`（只读）中应有来自 App Pod 的 `POST /ingest/traces/<project>` |
 | “Agent Control not verified” | Key 必须是组织级；`agent_control_url` 与头名；Pod 内预检 “Agent Control agent registered” |
-| 普通问题被 Prompt Injection 拦截 | 确认镜像包含“LLM 步骤 Control 输入只取最新用户消息”的版本（见 README 6.x）；阈值 0.80 |
-| PII 与 Injection 同时启用时，P001 回答被 Prompt Injection 拒绝 | PII Steer 的重试提示被 PRE Control 判为注入。AO 的 Wizard 为 Luna-3 时，镜像需为 `1.0.0-c556889` 或更新（重试提示直接陈述 Steer 要求，分数约 0.001）；不要靠提高阈值解决（见 [VALIDATION.md](VALIDATION.md#luna3)） |
+| 普通问题被 Prompt Injection 拦截 | 确认 Control 作用于 Trace 步骤、镜像为 `1.0.0-dd6e626` 或更新（Trace 步骤的输入只有用户本轮消息，见 README 6.6）；阈值 0.80 |
+| 启用 PII 或 Injection 后每次请求都失败，错误含 `The evaluator did not return a result for the requested record` | 这两条 Control 仍作用于 LLM 步骤（AO galileo-stack 1.1.565 起护栏评估器只给 trace 记录打分）。用镜像 `1.0.0-dd6e626` 或更新执行 `setup_demo_controls.py`（不带 `--bindings-only`），把 Step types 改为 Trace（见 [VALIDATION.md](VALIDATION.md#trace-step)） |
+| Control 生效但 Trace 中没有 Prompt Injection / PII 的 Control span | 镜像中的 `galileo-core` 低于 4.6.1，Trace 步骤的 Control 事件（`trace_call`）被丢弃；镜像需为 `1.0.0-dd6e626` 或更新 |
+| PII 与 Injection 同时启用时，P001 回答被 Prompt Injection 拒绝 | 只会出现在 Control 仍作用于 LLM 步骤的旧配置中：PII Steer 的重试提示被 PRE Control 判为注入。改为 Trace 步骤后，Injection 每轮只检查一次用户消息（见上一行）；镜像低于 `1.0.0-c556889` 时重试提示在 Luna-3 下约 0.99（见 [VALIDATION.md](VALIDATION.md#luna3)） |
 | 预检 `LLM endpoint … OpenAIAuthenticationError` | OpenAI Key 失效或被轮换：在运维节点更新 `secrets.toml` 的 `openai_api_key`，按第 7 节重跑 `10-prepare-namespace.sh` 与 `20-deploy.sh <当前标签>` |
 | PVC Pending / PG 不调度 | `postgres_node` 写错或该节点不可调度；本地盘 StorageClass 的 PVC 固定在首次调度的节点 |
 | 集群内问题与 AO 问题如何区分 | AO 的 `70-verify.sh` 全 PASS 且其他客户端正常 → 问题在本应用；本应用只读 AO 的 Service 与 CA ConfigMap，不改 AO |

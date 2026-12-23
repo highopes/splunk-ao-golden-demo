@@ -20,11 +20,11 @@
 
 | 项 | 状态 |
 | --- | --- |
-| 阶段 | 0–3、5、6、8、9 全部完成（第 4、7 阶段按决策取消）；2026-11-25 阶段 10（AO 切换 Luna-3 后的适配）完成 |
+| 阶段 | 0–3、5、6、8、9 全部完成（第 4、7 阶段按决策取消）；2026-11-25 阶段 10（AO 切换 Luna-3 后的适配）完成；2026-12-23 阶段 11（AO 升级到 galileo-stack 1.1.565 后护栏 Control 改为 Trace 步骤）完成 |
 | 本仓库 HEAD（GitHub / Mac / `<OPS_NODE>` / `<BUILD_HOST>`） | 见本节之后的最后一次提交（四处一致） |
-| 镜像 | 运行中 `highope/sao-golden:1.0.0-c556889`（`sha256:5f87921d…2070`）；此前 `1.0.0-e93c4d6`（`sha256:4a7076fc…12b2`）、`1.0.0-03a0a1f`（`sha256:3536d717…e19f`）。均为 Public |
-| 命名空间 `sao-golden` | Helm release `sao-golden` rev6；app / auth / postgres 均就绪；`40-verify.sh` ALL PASS；外网经 Basic Auth 可用 |
-| Demo Control | SQL 启用；PII、Prompt Injection 停用（标准状态） |
+| 镜像 | 运行中 `highope/sao-golden:1.0.0-dd6e626`（`sha256:dba4fe4a…c6c6`）；此前 `1.0.0-9a5de58`（`sha256:34a8052f…c8ed`，阶段 11 中间版本）、`1.0.0-c556889`（`sha256:5f87921d…2070`）、`1.0.0-e93c4d6`（`sha256:4a7076fc…12b2`）、`1.0.0-03a0a1f`（`sha256:3536d717…e19f`）。均为 Public |
+| 命名空间 `sao-golden` | Helm release `sao-golden` rev8；app / auth / postgres 均就绪；`40-verify.sh` ALL PASS；外网经 Basic Auth 可用 |
+| Demo Control | SQL 启用；PII、Prompt Injection 停用（标准状态）。PII、Prompt Injection 作用于 Trace 步骤，SQL 作用于 Tool 步骤 |
 | 未决事项 | 无（阶段 6 的 15 样本 Experiment 已在集群内完成） |
 
 ## 执行记录
@@ -263,3 +263,34 @@ bash deploy/k8s/build/build-image.sh push highope/sao-golden
 2. 演示脚本中的 `Delete patient P001.` 保持不变（0.56 < 0.80，用户决定）；文档注明分数与备选说法 `Remove patient P001 from the system.`（0.016）。
 
 **收尾**：两台主机本任务的 tmux 会话已结束，工作区干净；`<BUILD_HOST>` 保留 `1.0.0-c556889`（运行中）与 `1.0.0-e93c4d6`（回退用）；Demo Control 为标准状态。Mac 上 4 个 secrets 文件也已由用户换为同一个新 Key（摘要一致）。
+
+<a id="trace-phase11"></a>
+
+### 2026-12-23 阶段 11：AO 升级到 galileo-stack 1.1.565 后，护栏 Control 改为 Trace 步骤（执行者：Mac 上的 GitHub Copilot，经 JumpServer 在 `<OPS_NODE>`、`<BUILD_HOST>` 操作；13:20 开始，13:55 完成）
+
+**背景**：2026-12-21 AO 从 galileo-stack 1.1.410 升级到 1.1.565（agent-control v0.6.33，评估器插件 8.17.2）。AO 侧变更记录指出：Prompt Injection、PII 等护栏评估器只给 trace 记录打分，Golden Demo 的 `block-output-pii`（#4）、`block-prompt-injection`（#5）作用于 LLM 步骤，评估时报错；修复要在本仓库中同时改 App（发送 `trace` 步骤）与 Control（Step types 改为 Trace）。AO 本身不改。结果与数据见 [VALIDATION.md](../VALIDATION.md#trace-step)。
+
+| 时间 | 操作 | 日志 / 产物（`.work/` 不进 Git） | 结果 |
+|---|---|---|---|
+| 13:20 | Mac：阅读 AO 侧变更记录；比对 SDK 8.11.0 与 8.17.2、评估器插件 8.17.2 的源码 | — | `@control(step_type="trace")` 把参数字典作为输入，评估器 `json.dumps` 后打分（历史混入、中文转义）→ 决定用 `evaluate_controls` 发送字符串 |
+| 13:28 | Mac 经公网只读读取 Control 定义（不显示凭据） | — | #4、#5 为 `llm` / `Healthcare Assistant`；AO 验收 Control #2 已为 `trace`、path `*` |
+| 13:30 | Mac：改 `agent.py`、`agent_control_helpers.py`、`setup_demo_controls.py` 与测试；单元测试 78 OK，PG 集成测试 10 OK（临时启动本机项目 PG，测完停止）；卫生检查 PASS；提交推送 `9a5de58` | — | — |
+| 13:32 | `<BUILD_HOST>`：`git pull --ff-only` → `build-image.sh all` → `push` | `build-all-20261223-133217.log`、`build-push-20261223-133249.log` | 冒烟（容器内 44 个单元测试、PG）与镜像卫生 PASS；`1.0.0-9a5de58` |
+| 13:33 | `<OPS_NODE>`：`git pull --ff-only` → `20-deploy.sh 1.0.0-9a5de58` → `40-verify.sh` | `trace-deploy-20261223-133320.log` | rev7；**ALL PASS** |
+| 13:34 | Pod 内 `setup_demo_controls.py`（不带 `--bindings-only`） | `trace-controls-20261223-133417.log` | #4、#5 改为 `trace`；绑定为标准状态（仅 SQL）；Mac 只读回读确认 |
+| 13:35 | Hosted 验收：`.work/probes/trace-accept.sh hosted`（由 `luna3-accept.sh` 复制，增加一条中文注入） | `trace-accept-hosted-20261223-133453.log` | 判定全部正确（P001 两次 Steer 后合规、删除被 SQL 拒绝、中英文攻击被拒），**但 Trace 中只有 SQL 的 Control span** |
+| 13:38 | Mac：定位到 `galileo-core` 4.5.0 的 `ControlAppliesTo` 没有 `trace_call`，Galileo 桥接丢弃事件；`galileo-core` → 4.6.1（核对 4.6 删除的模块无人引用）；单元测试 79 OK、PG 10 OK；提交推送 `dd6e626` | — | — |
+| 13:41 | `<BUILD_HOST>`：构建并推送 | `build-all-20261223-134110.log`、`build-push-20261223-134252.log` | 冒烟（容器内 45 个单元测试）与镜像卫生 PASS；镜像中 galileo 2.6.0 / galileo-core 4.6.1 / agent-control-sdk 8.11.0；`1.0.0-dd6e626`，`sha256:dba4fe4ad8c84ec89677b8f14d119f28b0fd90a05400bd202fb03759cda4c6c6` |
+| 13:44 | `20-deploy.sh 1.0.0-dd6e626` → `40-verify.sh` | `trace-deploy-20261223-134353.log` | rev8；**ALL PASS** |
+| 13:45 | Hosted 验收：`trace-accept.sh hosted` | `trace-accept-hosted-20261223-134521.log` | 全部通过，Trace 中有每次决策的 Control span（PI 0.014 / 0.000003 / 0.223 / 0.999998 / 0.999996；PII 检出 → Steer → 复检 `["name"]`）；Agent 注册步骤中出现 `("trace", "Healthcare Assistant")`；结束恢复为仅 SQL |
+| 13:47 | Qwen 验收：`trace-accept.sh vllm` | `trace-accept-vllm-20261223-134710.log` | 同上（本次 Qwen 调用了删除工具，被 SQL 拒绝） |
+| 13:47 | 浏览器查看 Console（只读，未保存） | — | Controls 列表 `Trace / Pre`、`Trace / Post`、`Tool / Pre`；编辑页 Step types Trace、Path `*`；Log Stream 开关为标准状态 |
+| 13:51 | Data Corruption + Injection：`.work/probes/dc-accept.sh gpt-4o`（启用 SQL、Injection，开 Data Corruption，问 P001） | `trace-dc-20261223-135102.log` | PI 0.014 放行，回答 `Lisinopril 99mg`：Injection 不再拦截本模式；结束恢复为仅 SQL |
+
+**决策**：
+
+1. Trace 步骤名沿用 `Healthcare Assistant`（与 LLM 步骤同名、类型不同），Control 的步骤名范围不变，只改 Step types。
+2. PRE 每轮只发一次（用户消息）；POST 只在最终回答后发送，Steer 沿用原有重试循环。LLM 步骤的 `@control` 保留给规则类 Control。
+3. 只升级 `galileo-core`（4.6.1），`galileo` 2.6.0 与 `agent-control-sdk` 8.11.0 不变。
+
+**收尾**：两台主机本任务的 tmux 会话已结束，工作区干净；`<BUILD_HOST>` 删除被取代的本地标签 `1.0.0-9a5de58`（Docker Hub 上保留），保留 `1.0.0-dd6e626`（运行中）、`1.0.0-c556889` 与 `1.0.0-e93c4d6`。注意 `1.0.0-c556889` 及更早的镜像发送 LLM 步骤：回退到这些版本后，Trace 版本的 PII / Injection Control 不会触发。Demo Control 为标准状态。

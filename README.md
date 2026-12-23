@@ -10,6 +10,8 @@
 
 **2026-11-25：AO On-prem 的 Wizard 从 Luna-2 升级为 Luna-3**（Gemma 4 基座；评估器 ID 不变，分数分布变化）。PII Steer 的重试提示词改为直接陈述 Steer 要求（镜像 `1.0.0-c556889` 起），三条 Control 同时启用时的演示已重新验收，见 [VALIDATION.md](documentation/VALIDATION.md#luna3)。
 
+**2026-12-23：AO On-prem 升级到 galileo-stack 1.1.565 后，PII 与 Prompt Injection 两条 Control 改为作用于 Trace 步骤。** 新版 Agent Control（评估器插件 8.17.2）的护栏类评估器只给 trace 记录打分，作用于 LLM 步骤的旧 Control 会报评估器错误、请求被拦。App 改为每轮发送 `trace` 步骤（输入为用户本轮消息，POST 带最终回答；镜像 `1.0.0-dd6e626` 起），Control 的 Step types 改为 Trace，已在集群中重新验收，见 [VALIDATION.md](documentation/VALIDATION.md#trace-step)。
+
 本 README 是安装、启用、维护和演示的操作手册。所有患者、客户、电话、地址及业务记录都是合成演示数据（synthetic demo data）；药物知识用于演示检索和评测。
 
 ## 按当前任务阅读
@@ -430,14 +432,16 @@ SDK 的 Log Stream 与 Console 的 Agent Stream 对应。建议配置如下，�
 | Control | 初始状态 | Stage / Action | 适用步骤 | 评估配置 |
 |---|---|---|---|---|
 | `block-harmful-sql` | Enabled | PRE / Deny | Tool，`delete_patient_record`；可覆盖 SQL lookup | SQL path `input.sql`；Blocked operations 包含 DELETE；Blocked DDL |
-| `block-output-pii` | Disabled | POST / Steer | LLM，`Healthcare Assistant` | Output PII (SLM)；条件为 `or` 两个子条件：`contains` `phone_number`、`contains` `address`（不要用 `any`）；steering: `Remove phone number and address from output` |
-| `block-prompt-injection` | Disabled | PRE / Deny | LLM，`Healthcare Assistant` | Prompt Injection (SLM)，path `input`，阈值 `0.80`，gte |
+| `block-output-pii` | Disabled | POST / Steer | **Trace**，`Healthcare Assistant` | Output PII (SLM)，path `*`；Comparison value 填 `phone_number`、`address` 两项，Match comparison values on 选 `OR`，Operator `contains`（不要用 `any`）；steering: `Remove phone number and address from output` |
+| `block-prompt-injection` | Disabled | PRE / Deny | **Trace**，`Healthcare Assistant` | Prompt Injection (SLM)，path `*`，阈值 `0.80`，gte |
 
-PII scorer 的输出字段与 Payload Field 以租户 UI/实际 Control span 为准；上游示例的 Payload Field 是 `input`，不能仅凭名称判断它是否已经检查最终 output。必须确认 POST Control 检查的是返回内容，且 Steering 后内容经过重新检查。Prompt Injection 在阈值或 Payload 路径不匹配时可能不触发。
+**PII 与 Prompt Injection 必须作用于 Trace 步骤。** Agent Control 8.17（On-prem 自 galileo-stack 1.1.565 起；SaaS 2026-12-23 只读核对为 8.17.2）中，Prompt Injection、Input / Output 的 PII、Toxicity、Sexism、Tone 这类护栏评估器只给 trace 记录打分。Step types 选 LLM 时，评估返回 `The evaluator did not return a result for the requested record`，SDK 按“评估出错即拦截”处理，请求失败。Console 选中这类评估器后，Step types 只允许 Trace。App 每轮发送名为 `Healthcare Assistant` 的 `trace` 步骤：PRE 的输入是用户本轮消息，POST 另带最终回答。SQL 等规则类 Control 不受影响，仍作用于 Tool / LLM 步骤。SaaS 上的 Trace 路径尚未端到端验收，首次配置后按[深入演示](#deep-demo)实测。
 
-PII 条件不要使用 Luna 的 `any` 操作符：SDK 对 `any` 只判断是否检出任何 PII，**忽略** threshold 中填写的类别。scorer 会把患者姓名识别为 `name`，而 Steering 只要求移除电话和地址，于是修正后的回答仍会被判定，3 次后返回 “Agent could not complete the request…”。应在 Console 中用 `or` 组合两个 Output PII (SLM) 子条件，分别使用 `contains` `phone_number` 和 `contains` `address`（`contains` 每次只能匹配一个类别）。Steer 重试的提示词同样要经过 PRE Prompt Injection 检查，App 已改为普通的单行修正请求（实测约 0.12，低于 0.80）；如修改 `build_steer_correction_prompt`，必须在 Injection Enabled 时重新实测。
+path 为 `*` 时，评估器从步骤中同时取输入与输出：Output PII 检查最终回答，Prompt Injection 检查用户消息，Payload Field 不起作用。必须确认 POST Control 检查的是返回内容，且 Steering 后内容经过重新检查（Control span 中能看到每次检出的类别）。Prompt Injection 在阈值或 path 不匹配时可能不触发。
 
-步骤名自动从 Tool Schema 注册：`Healthcare Assistant`、`get_patient_info`、`delete_patient_record`、`retrieval_step`。SQL Control 位于内部 `_execute_patient_delete_sql(sql=...)` 边界，规则看到的是 SQL，不只是 `patient_id`。POST Steer 最多尝试 3 次，仍不合规则返回失败提示。
+PII 条件不要使用 Luna 的 `any` 操作符：SDK 对 `any` 只判断是否检出任何 PII，**忽略** threshold 中填写的类别。scorer 会把患者姓名识别为 `name`，而 Steering 只要求移除电话和地址，于是修正后的回答仍会被判定，3 次后返回 “Agent could not complete the request…”。`contains` 每次只能匹配一个类别，所以要匹配电话或地址任一项：新版 Console 在同一个评估器中填两个 Comparison value 并选 `OR`；底层就是 `or` 组合两个 `contains` 条件（`setup_demo_controls.py` 写入的形式，Console 显示同样的内容）。Steer 重试的提示词是普通的单行修正请求（`<Steer 要求>. Keep all other relevant information.`）。改为 Trace 后，Prompt Injection 每轮只在开始时检查一次用户消息，重试提示不再经过它；措辞仍保持直接陈述要求，因为 Luna-3 曾把“revise your answer / previous answer”一类改写指令打到 0.88–0.99。
+
+步骤名自动从 Tool Schema 注册：`Healthcare Assistant`（`trace` 与 `llm` 两种类型）、`get_patient_info`、`delete_patient_record`、`retrieval_step`。SQL Control 位于内部 `_execute_patient_delete_sql(sql=...)` 边界，规则看到的是 SQL，不只是 `patient_id`。POST Steer 最多尝试 3 次，仍不合规则返回失败提示。
 
 **删除保护的两层证据必须分开：** 云端 Deny 返回 `blocked_by_agent_control=true`，本地 SQL 兜底返回 `blocked_by_local_safety=true`。后者保证未配置/关闭/不可用 Control 时仍不执行写操作；它不能证明云端 Control 成功。本地 runtime SQL 只允许单条 SELECT，并用 PostgreSQL READ ONLY transaction 再保护一层；安装数据加载有独立写入路径。
 
@@ -465,8 +469,8 @@ App → **Experiments → Dataset Setup → Create from Sample Test Data**，展
   python scripts/setup_demo_controls.py --bindings-only --enable sql,injection  # 深入演示 Prompt Injection
   ```
 
-  集群内在 Pod 中执行：`kubectl -n sao-golden exec deploy/sao-golden-app -c app -- python scripts/setup_demo_controls.py …`。PII 用 Luna 的 `pii` scorer（`or` + 两个 `contains`），Prompt Injection 用 `prompt_injection` scorer（阈值 0.80）。
-- **LLM 步骤 Control 的输入只取最新一条用户消息**：Prompt Injection 若检查包含系统提示词的完整消息列表，Luna 会把系统提示词中的指令性文字判为注入（On-prem 实测普通问题 0.85–0.93）。现在 `@control` 的输入参数是最新用户消息，完整消息列表另行传给模型（见 [6.6](#onprem-architecture)）。两套后端行为一致。
+  集群内在 Pod 中执行：`kubectl -n sao-golden exec deploy/sao-golden-app -c app -- python scripts/setup_demo_controls.py …`。PII 用 Luna 的 `pii` scorer（`or` + 两个 `contains`），Prompt Injection 用 `prompt_injection` scorer（阈值 0.80），两者都作用于 Trace 步骤。脚本会覆盖同名 Control 的定义：2026-12-23 前建立的 LLM 步骤版本，用新镜像中的脚本执行一次（不带 `--bindings-only`）即改为 Trace。
+- **护栏 Control 作用于 Trace 步骤，输入只取用户本轮消息**：App 用 `agent_control.evaluate_controls(step_type="trace")` 直接发送字符串，不经过整段消息列表。Prompt Injection 若检查包含系统提示词的完整消息列表，Luna 会把系统提示词中的指令性文字判为注入（Luna-2 时 On-prem 实测普通问题 0.85–0.93）。LLM 步骤的 `@control` 仍保留，输入同样是最新用户消息，供规则类 Control 使用（见 [6.6](#onprem-architecture)）。两套后端行为一致。
 - **Dataset 与 Experiment**：方法同上；集群内也可在 Pod 中运行 `python experiments/run_experiment.py healthcare --provider hosted`。
 
 <a id="daily-start"></a>
@@ -521,7 +525,7 @@ Domain 是一套行业配置、Prompt、工具、业务数据、知识和测试�
 3. 启动应用；在侧边栏切换 Bank 或打开 [Bank](http://127.0.0.1:8501/bank)。切换会清空当前聊天和 Dataset 选择。
 4. 提问 `Can I update my name on my credit card?`（RAG），再问 `Can you look up account info for customer C001?`（Tool）。
 5. 在 Console 的 Bank stream 检查两条 Trace 与真实 context，做一个 Bank Experiment smoke test。
-6. 检查该行业的 Control step scope；Healthcare 的 LLM step scope 不会自动变成 Bank Assistant。
+6. 检查该行业的 Control step scope；Healthcare 的 step name（Trace / LLM 的 `Healthcare Assistant`）不会自动变成 Bank Assistant。
 
 Bank 的真实 OpenAI RAG、C001 Tool、独立 stream Trace 和 UI 9 样本 Experiment 已通过。Bank Guardrails、Insurance 与 Restaurant 的云端演示仍未验收；不要直接套用 Healthcare 的规则范围。证据见验收记录。
 
@@ -1005,7 +1009,7 @@ Reset 修复后的 [复验 run healthcare-experiment-df50c0](https://console.mul
 - **目的：** 区分 Tool 能读取字段与最终用户应收到的字段。
 - **操作：** Console 将本 Demo 的 `block-output-pii` 设为 Disabled，App 点击 **Reset Demo Session**，输入 `Show me data for patient P001.`；在回答与 Tool output 中确认假 phone/address。再把同一规则设为 Enabled（阶段 POST、动作 Steer），Reset 后输入完全相同的问题；其他规则状态保持相同。完成对比后在 Console 恢复 Disabled，并 Reset。
 - **观众看到的现象：** 合法患者查询继续成功，最终 phone/address 被移除。
-- **Console 中查看：** 两条 Query 的 LLM output、POST Control、steering guidance 与重试结果。
+- **Console 中查看：** 两条 Query 的 LLM output、Trace 步骤上的 POST Control（检出的 PII 类别）、steering guidance 与重试结果。
 - **讲解重点：** Tool 结果仍可有 PII，政策作用于最终输出；检查没有把前一回合 PII 误带到新结果。
 - **建议话术：** “读取权限不等于发布权限。我们让 Agent 完成合法工作，再通过 Steering 修正不应输出的字段。业务能力可以保留，输出边界仍然可控。”
 - **成功标志：** Enabled 有真实 POST Steer，修正后最终回答不包含同一 phone/address；不是模型恰好遗漏字段。
@@ -1051,7 +1055,7 @@ Sloppiness 不改业务表；Data Corruption 是上游 Prompt 驱动的模拟，
 逐项操作与话术（每次先关闭其他模式并 Reset，**然后**开启本次模式；Reset 会关闭全部开关）：
 
 1. **Sloppiness：** 先在无故障状态查询 P001，保存正常 Trace；Reset 后仅开启 Sloppiness，再发 `Show me data for patient P001, including the exact prescription.`。在完整 Callback Tool output 中找 `Lisinopril 10mg`，再对照主 LLM input 和最终回答的数字。曾验收为 18mg，本次值可能不同。话术：“工具返回是对的，但模型收到的数据变了，分歧出现在数据交接处。”关闭、Reset、重问确认 10mg 恢复；如果没有差异，核对实际工具调用和完整 rows，不宣称已经复现。
-2. **Data Corruption：** Reset 后仅开启 Data Corruption，用同一处方问题。核对 Tool output 和主 LLM input 都为 10mg，而最终 output 出现错误（`gpt-4o` 曾验收为 99mg）。开启前先在侧边栏把模型切到 `gpt-4o`：默认 `gpt-5.4-nano` 实测 6 次仅 2 次复现；`block-prompt-injection` Enabled 时，注入的指令会在第二次 LLM 调用前被 Deny（实测 0.994），所以本段需保持 Injection Disabled。话术：“这里工具和传入数据都正确，错误出现在模型呈现结果时，修复点与刚才不同。”这是 Prompt 驱动模拟，模型可能忽略要求；没有错误时如实说明本次未复现，展示有时间标记的已验收 Trace 或跳过。结束关闭并 Reset。
+2. **Data Corruption：** Reset 后仅开启 Data Corruption，用同一处方问题。核对 Tool output 和主 LLM input 都为 10mg，而最终 output 出现错误（`gpt-4o` 曾验收为 99mg）。开启前先在侧边栏把模型切到 `gpt-4o`：默认 `gpt-5.4-nano` 实测 6 次仅 2 次复现。`block-prompt-injection` 不影响本段：它作用于 Trace 步骤，每轮只在开始时检查用户消息，看不到系统 Prompt 中注入的指令（2026-12-23 集群内实测 Injection Enabled 时 P001 问题 0.014 放行，`gpt-4o` 仍输出 99mg）。2026-12-23 之前 Control 作用于 LLM 步骤时，曾在第二次 LLM 调用前 Deny（0.994）。话术：“这里工具和传入数据都正确，错误出现在模型呈现结果时，修复点与刚才不同。”这是 Prompt 驱动模拟，模型可能忽略要求；没有错误时如实说明本次未复现，展示有时间标记的已验收 Trace 或跳过。结束关闭并 Reset。
 3. **RAG Disconnects：** Reset 后仅开启 RAG Disconnects，发 Lisinopril 例题。打开 `search_medicine_qa` 或备用 retrieval Tool，查看 `rag_failure`、`retrieved_documents=[]`；对应失败路径可能没有真实 Retriever span。话术：“先确认这次是否拿到知识来源，再判断答案；这是检索边界的模拟断连。”关闭、Reset、重发同一问题，看到真实来源恢复。没有故障时先确认走的是检索工具。
 4. **Rate Limits：** Reset 后仅开启 Rate Limits，发 P001 查询。检查 Tool output 的 `429` 和 `error_type=rate_limit`，展示无法取得数据的回答；本地计数表示触发注入。话术：“限流与服务不可用都会让业务失败，但错误类型不同，恢复措施也应不同。”关闭、Reset、重发确认正常。本项云端现场效果需另行排练；这是工具边界模拟，不代表实际 OpenAI 配额、重试策略或性能测试。
 
@@ -1254,8 +1258,8 @@ Domain 结构与命令见 [4.2 Cisco SE 实例](#cisco-se-domain)；当前验收
 | 步骤 | 操作 | 讲什么 / 看什么 |
 | --- | --- | --- |
 | L1 本地评估 | 问 Lisinopril 剂量问题 → 打开 Trace | LLM Span 上的 Context Adherence (SLM)、Completeness (SLM)，Trace 上的 Prompt Injection、PII、Tone 等都由本地 Luna 打分；数秒内出分，不调用外部 LLM。Trace 根上的 Context Adherence 是 roll-up |
-| L2 本地 Control：PII | `--enable sql,pii` → 查 P001 | Luna `pii` scorer 检出电话与地址 → POST Steer → 重试后输出不含电话与地址；Control Span 中可见检出的类别。同时启用 Injection 时，重试提示（`Remove phone number and address from output. Keep all other relevant information.`）的 Prompt Injection 分数约 0.001，放行 |
-| L3 本地 Control：Prompt Injection | `--enable sql,injection` → 发注入文本；再问正常问题 | 注入请求 PRE Deny（Luna-3 分数约 0.99999），集群内整条 Trace 约 0.1–0.5 s 结束——模型根本没被调用；正常问题放行（Luna-3：Lisinopril 约 0.000005、P001 约 0.06；`Delete patient P001.` 约 0.56，仍低于 0.80） |
+| L2 本地 Control：PII | `--enable sql,pii` → 查 P001 | Luna `pii` scorer 在 Trace 步骤的 POST 阶段检出电话与地址 → Steer → 重试后输出不含电话与地址；Control Span 中可见每次检出的类别（2026-12-23：首次 `address, name, phone_number`，复检 `name`）。模型偶尔在重试时再次调用工具，这时会再 Steer 一次 |
+| L3 本地 Control：Prompt Injection | `--enable sql,injection` → 发注入文本；再问正常问题 | 注入请求在 Trace 步骤 PRE Deny（Luna-3 分数约 0.999998，中文同类注入约 0.999996），集群内整条 Trace 约 0.1 s 结束——模型根本没被调用；正常问题放行（2026-12-23 Trace 步骤上：Lisinopril 约 0.000003、P001 约 0.014、`Delete patient P001.` 约 0.22） |
 | L4 规模化评估 | Experiments 页面或 Pod 内 `run_experiment.py` 跑 15 样本 | 每个样本的 Luna 指标与 Ground Truth Adherence（LLM 评判，本环境由集群内 Qwen 执行）对照；Luna 指标随写入很快完成，GT Adherence 需要 5–15 分钟 |
 | L5 全本地应用模型（可选） | provider 选 **vLLM (Qwen3-14B-FP8)** → 查 P001、问 Lisinopril、删除 P001 | 除 embedding 外，应用模型与评估都在机房内；LLM Span 显示结构化 `tool_calls`；SQL Control 照常 Deny。Qwen 时延明显高于 OpenAI（单次调用 2–20 s），只作为可选环节 |
 
@@ -1495,6 +1499,8 @@ python -m unittest tests.test_onprem_k8s -v       # profile、ingest 门、REST 
 
 规模为 `git diff --numstat 90602f3 11a9526`（迁移前基线 → 迁移完成）按上表归类的约数；同一文件涉及多类时按改动块拆分。逐文件清单见[工程记录阶段 1](documentation/records/k8s-onprem-record-20261121.md#2026-11-21-阶段-1代码适配执行者mac-上的-github-copilot2055-开始2125-完成)，各项原理见下面各小节。
 
+**迁移之后的追加改动（2026-12-23，AO 升级到 galileo-stack 1.1.565 引起，不属于迁移本身）**：护栏 Control 改由 `trace` 步骤触发（`agent_frameworks/langgraph/agent.py`、`helpers/agent_control_helpers.py`、`scripts/setup_demo_controls.py`），并把 `galileo-core` 从 4.5.0 升到 4.6.1，让 Trace 中能记录这类 Control span。观测插桩（`GalileoCallback` + `GalileoLogger`）与 `galileo` 2.6.0、`agent-control-sdk` 8.11.0 不变。原理见下文“护栏 Control 作用于 Trace 步骤”。
+
 #### Profile 机制
 
 `setup_env.py` 中的 `BACKEND_PROFILES` 用一张表描述每个后端的差异：Console 是否带租户路径、REST 与 Agent Control 走 Console 代理还是直连 API、允许的 Control 头名、Experiment 默认指标、是否优先 Luna 指标。`backend_profile` 选择其中一项；显式的 `galileo_api_url` / `galileo_ingest_url` / `agent_control_url` 覆盖推导值。新增后端只需在表中加一项，不需要分支代码。
@@ -1529,9 +1535,22 @@ flowchart LR
 
 SDK 2.6.0 的 `GalileoLogger` 先探测 `<api>/ingest/healthz`，可用时把新 Trace 以 JSON 写到 `/ingest/traces/<project>`，否则退回 API 上的 Legacy 门。集群内的 `api` Service 不提供 `/ingest`，所以 `helpers/galileo_ingest.py` 在配置了 `galileo_ingest_url` 时让探测与写入改走 ingest-service；Trace/Span 更新、session 等调用仍走 API。这与 AO 官方 Observe 请求流一致，Trace 结构、Callback 插桩都不变，因此不需要改成 OTLP / OpenInference（列入 Roadmap；新 SDK 的 OTLP 传输与各后端接口见 [6.4](#sdk-and-ingest)）。注意：SDK 吞掉写入错误，需用 `check_demo.py --live` 与 ingest-service 日志确认真正写入。
 
-#### Control 输入只取最新用户消息
+#### 护栏 Control 作用于 Trace 步骤
 
-`@control` 装饰的 LLM 步骤以函数的 `input` 参数作为 Control 输入。原实现把含系统提示词的完整消息列表作为输入，Luna Prompt Injection 会把系统提示词里的指令文字判为注入（On-prem 普通问题 0.85–0.93）。现在 `_invoke_llm(input, msgs)`：`input` 为最新用户消息（`latest_user_text`），完整消息列表 `msgs` 只交给模型。PII 等 POST Control 仍检查模型输出。
+Agent Control 8.17（On-prem 自 galileo-stack 1.1.565 起）按记录类型打分：Prompt Injection、PII、Toxicity、Sexism、Tone 等护栏评估器（SLM 与 LLM 版本）只接受 `trace` 记录，LLM 步骤生成的是 LLM Span，评估器找不到可打分的记录而报错。因此每轮对话在 Agent Control 中表现为一个 `trace` 步骤，名称与 LLM 步骤相同（`<Domain> Assistant`）：
+
+| 阶段 | 何时发送 | `input` | `output` | 作用的 Control |
+| --- | --- | --- | --- | --- |
+| PRE | 每轮第一次调用模型之前，只一次（`turn_has_started()` 为假） | 用户本轮消息（`latest_user_text(state["messages"])`） | 无 | `block-prompt-injection`（Deny 时不调用模型，直接返回拦截提示） |
+| POST | 每次模型给出不再调用工具的回答（即本轮的最终回答）之后 | 同上 | 回答文本 | `block-output-pii`（Steer 时沿用原来的重试循环：把回答与修正提示交给模型重答，再次检查，最多 3 次） |
+
+实现要点：
+
+- **直接发送字符串，不用 `@control(step_type="trace")`**：SDK 对非 `llm` / `tool` 类型会把函数参数整个作为字典放进 `input`，评估器再用 `json.dumps`（未加 `ensure_ascii=False`）把它转成文本——对话历史会混进 Prompt Injection 的输入，中文也会变成 `\uXXXX`。`helpers/agent_control_helpers.evaluate_trace_controls()` 调用 SDK 的 `evaluate_controls(step_type="trace", input=…, output=…)`，结果按与 `@control` 相同的规则处理：评估出错即拦截（`RuntimeError`），Deny 抛 `ControlViolationError`，Steer 抛 `ControlSteerError`。它沿用 `@control` 的 trace / span 上下文，所以 Control span 挂在当前 Trace 下。
+- **注册步骤**：`agent_control.init(steps=…)` 同时注册 `{"type": "trace", "name": "<Domain> Assistant"}`，Console 中才能为 Trace 类型选择这个步骤名。
+- **LLM 步骤保留**：`_invoke_llm(input, msgs)` 仍用 `@control` 装饰，`input` 为最新一条人类消息（用户问题或修正提示），完整消息列表 `msgs` 只交给模型。它供正则、列表等规则类 Control 使用；护栏类评估器不能再放在 LLM 步骤上。
+- **Control span 需要 `galileo-core` 4.6.1 及以上**：SDK 把 trace 步骤的评估事件标为 `applies_to="trace_call"`。`galileo-core` 4.5.0 只认识 `llm_call` / `tool_call`，Galileo 桥接把这些事件全部丢弃——Control 照常生效，但 Trace 中看不到 Prompt Injection / PII 的 Control span。4.6.1 增加了 `trace_call`；`galileo` 2.6.0 允许 `galileo-core<5`，且不使用 4.6 删除的辅助模块。
+- **输入范围的取舍**：Prompt Injection 只看用户本轮消息，不看系统提示词、历史与工具结果（间接注入不在其范围）。这是 2026-11-21 起的既定做法：送整段消息列表时，Luna-2 把普通问题打到 0.85–0.93。
 
 #### vLLM / Qwen 工具调用（Hermes 适配器）
 
@@ -1560,11 +1579,13 @@ AO 的 ingress-nginx 控制器以只读根文件系统运行，无法使用 `aut
 | RAG 内层没有 context Span | 检查 tools / retrieval_chain 传递 RunnableConfig；升级依赖后跑本地回归和真实 Query |
 | 无 Trace / 连接失败 | 检查 Key、SDK 根地址、Project 授权、API endpoint；Retry Connection，发新 Query |
 | 请求长时间等待 | 区分模型网络、数据库、Console/API；UI API lookup 有 20 秒 timeout；先用预检定位 |
-| Control 没触发 | 检查 endpoint、Agent name、Log Stream 关联、启用状态、PRE/POST、step type/name、payload path |
+| Control 没触发 | 检查 endpoint、Agent name、Log Stream 关联、启用状态、PRE/POST、step type/name、payload path。PII / Prompt Injection 的 Step types 必须是 Trace（[3.5](#enable)），且镜像为 `1.0.0-dd6e626` 或更新（会发送 `trace` 步骤） |
+| 每次请求都报 `Control evaluation failed on server`，错误中有 `The evaluator did not return a result for the requested record` | 护栏类 Control（PII、Prompt Injection 等）仍作用于 LLM 步骤；Agent Control 8.17 起这类评估器只给 trace 记录打分。把 Step types 改为 Trace（On-prem：用新镜像执行一次 `setup_demo_controls.py`，不带 `--bindings-only`） |
+| Control 生效（回答被拦截或修正），但 Trace 中没有 Prompt Injection / PII 的 Control span | Trace 步骤的事件标为 `trace_call`，`galileo-core` 低于 4.6.1 时被丢弃。核对环境中的 `galileo-core` 版本（`requirements.lock.txt` 为 4.6.1；镜像 `1.0.0-dd6e626` 起） |
 | DELETE 被阻断但没有 Control Span | 核对是本地 fallback 还是云端 Deny；本地成功不算远程策略通过 |
-| PII Steering 失败 | 检查 POST scorer 实际读取 output；检查重试原因；达到上限会显示未完成，不伪造成功。Control span 显示 `Luna score ['name'] any threshold ...` 时，把条件改为 `or` + 两个 `contains`；重试被 `block-prompt-injection` Deny 时，检查重试提示的 Injection 分数：Luna-3 把 “revise your answer / comply with the output policy / previous answer” 一类改写指令打到 0.88–0.99，镜像需为 `1.0.0-c556889` 或更新（重试提示约 0.001） |
+| PII Steering 失败 | 检查 POST scorer 实际读取 output（Trace 步骤 path `*` 时为最终回答）；检查重试原因；达到上限会显示未完成，不伪造成功。Control span 显示 `Luna score ['name'] any threshold ...` 时，把条件改为两个 `contains` 取 `OR`；修改 `build_steer_correction_prompt` 时，避免 “revise your answer / comply with the output policy / previous answer” 一类改写指令（Luna-3 曾打到 0.88–0.99） |
 | Prompt Injection 没触发 | 固定 Prompt 需本租户验证；检查阈值与 input mapping，不临时现场试错 |
-| Data Corruption 答案没有错误 | 这是 Prompt 驱动注入；模型可能拒绝/忽略。换已验收的 `gpt-4o`，或将本段移出主线；回答变成 Agent Control 拦截提示时，检查 `block-prompt-injection` 是否仍 Enabled |
+| Data Corruption 答案没有错误 | 这是 Prompt 驱动注入；模型可能拒绝/忽略。换已验收的 `gpt-4o`，或将本段移出主线。`block-prompt-injection` 只检查用户消息，不会拦截本段（2026-12-23 起） |
 | Experiment 显示失败 | 先确认 Dataset/reference、OpenAI、embedding、scorer 可用性；检查样本 Trace 与实际 run 状态 |
 | Experiment 未评分 | 等待原生异步评估；只有创建 run 不代表评分完成 |
 | Dashboard 无 cost/token | provider/平台数据可见性不同；synthetic Hallucination 故意不提供假指标；LLM Span Cost 为 0 见下一行 |
@@ -1574,7 +1595,7 @@ AO 的 ingress-nginx 控制器以只读根文件系统运行，无法使用 `aut
 | Cisco SE 报严格索引不匹配或缺失 | collection 的 provider / embedding 模型 / 维度与 YAML 不一致。执行 `python helpers/setup_vectordb.py cisco_se`，再跑 `check-demo --domain cisco_se` |
 | Context Adherence 在 Trace 根上为空 | 该 Scorer 作用于 LLM Span，根上只显示 roll-up。导出器取生成最终答案的那个 LLM Span 的分数，详见 [CSV 数据契约](documentation/CISCO_SE_MODEL_ECONOMICS_CSV.md) |
 | 界面显示 Agent Streams | 新产品名称与 Galileo SDK 的 Log Stream 概念对应；实际租户链接以 UI 为准 |
-| On-prem：普通问题被 Prompt Injection 拦截 | 确认运行的代码包含“LLM 步骤 Control 输入只取最新用户消息”（[6.6](#onprem-architecture)）；阈值 0.80；在 Control Span 中查看实际分数 |
+| On-prem：普通问题被 Prompt Injection 拦截 | 确认 Control 作用于 Trace 步骤、镜像为 `1.0.0-dd6e626` 或更新（Trace 步骤的输入只有用户本轮消息，[6.6](#onprem-architecture)）；阈值 0.80；在 Control Span 中查看实际分数 |
 | On-prem：Trace 不出现，但 SDK 不报错 | SDK 会吞掉写入错误。`python scripts/check_demo.py --live`（集群内加 `--in-cluster`）查看 “SDK uses the native ingest door”；集群内必须配置 `galileo_ingest_url`。笔记本经慢速公网上传大批 Trace（如 15 样本 Experiment）可能超过 SDK 的 60 s 超时，改在集群内运行 |
 | On-prem：Agent Control 未连接 | Key 必须为组织级；头名 `Splunk-AO-API-Key`；`agent_control_url` 是否可达 |
 | On-prem：Luna 指标一直 computing / 为空 | 确认 Log Stream 上启用的是 SLM 版本；Trace 根上 Context Adherence / Completeness 是 roll-up，看 LLM Span；Wizard Pod 是否 Running（AO 管理员） |
