@@ -321,6 +321,12 @@ class TraceControlTests(unittest.TestCase):
         self.assertTrue(turn_has_started(turn + [AIMessage(content='', tool_calls=[call])]))
         self.assertTrue(turn_has_started(turn + [AIMessage(content='', tool_calls=[call]), ToolMessage(content='{}', tool_call_id='c1')]))
 
+    def test_galileo_records_trace_control_spans(self):
+        # galileo-core 4.5.0 had no trace_call: the bridge dropped every trace control event.
+        from agent_control.evaluation_events import map_applies_to
+        from galileo.logger.control import ControlAppliesTo
+        self.assertEqual(ControlAppliesTo(map_applies_to('trace')).value, 'trace_call')
+
     def test_domain_registers_trace_step_with_llm_step_name(self):
         from helpers.agent_control_helpers import build_agent_control_steps
         steps = build_agent_control_steps('Healthcare Assistant', ['get_patient_info', 'search_medicine_qa'])
