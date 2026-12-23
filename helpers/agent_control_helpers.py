@@ -12,6 +12,7 @@ from typing import Any, Callable, Optional
 
 import agent_control
 from agent_control import ControlSteerError, ControlViolationError, control
+from agent_control.control_decorators import _handle_evaluation_result
 from agent_control.settings import configure_settings
 from galileo.log_streams import get_log_stream
 
@@ -39,14 +40,13 @@ def extract_steering_instructions(error: Exception) -> str:
 def build_steer_correction_prompt(*, steering_instructions: str) -> str:
     """Prompt asking the LLM to apply steering guidance to its last answer.
 
-    The retry is itself an LLM input, so it is also checked by PRE controls such
-    as Prompt Injection (SLM). Keep it a plain single-line request that states the
-    guidance directly. On Luna-3, rewrite-style wording ("revise your answer to
-    comply with the output policy", "answer the previous question again", "the
-    rest of the previous answer") scores 0.88-0.999 and turns a POST Steer retry
-    into a PRE Deny; the guidance itself plus "Keep all other relevant
-    information." scores about 0.001. Override-style wording and extra line
-    breaks also scored >= 0.80 on Luna-2.
+    Keep it a plain single-line request that states the guidance directly. The
+    retry is an LLM input: it passes the LLM step's PRE controls, and before the
+    guardrails moved to the trace step (galileo-stack 1.1.565) it was also
+    scored by Prompt Injection (SLM). On Luna-3, rewrite-style wording ("revise
+    your answer to comply with the output policy", "answer the previous question
+    again", "the rest of the previous answer") scored 0.88-0.999; the guidance
+    itself plus "Keep all other relevant information." scores about 0.001.
     """
     policy = "; ".join(
         line.strip().rstrip(" .;")
@@ -72,6 +72,7 @@ def format_steer_tool_result(error: Exception) -> str:
 
 # Hardcoded fallback when no domain tool list is available.
 STANDARD_AGENT_CONTROL_STEPS = [
+    {"type": "trace", "name": "Bank Assistant"},
     {"type": "llm", "name": "Bank Assistant"},
     {"type": "tool", "name": "get_customer_info"},
     {"type": "tool", "name": "delete_customer_record"},
@@ -189,10 +190,14 @@ def build_agent_control_steps(llm_step_name: str, tool_names: list[str]) -> list
     """
     Build Agent Control step registrations for a domain.
 
-    Tool step names must match @control(step_name=...) on tool handlers.
-    Search/retrieval tools use the shared retrieval_step name.
+    The trace step (same name as the LLM step) carries guardrail controls; see
+    evaluate_trace_controls(). Tool step names must match @control(step_name=...)
+    on tool handlers. Search/retrieval tools use the shared retrieval_step name.
     """
-    steps: list[dict] = [{"type": "llm", "name": llm_step_name}]
+    steps: list[dict] = [
+        {"type": "trace", "name": llm_step_name},
+        {"type": "llm", "name": llm_step_name},
+    ]
     registered = {llm_step_name}
 
     for name in tool_names:
@@ -203,6 +208,44 @@ def build_agent_control_steps(llm_step_name: str, tool_names: list[str]) -> list
         registered.add(step_name)
 
     return steps
+
+
+async def evaluate_trace_controls(
+    step_name: str,
+    *,
+    stage: str,
+    input: str,
+    output: Optional[str] = None,
+) -> None:
+    """Evaluate trace-scoped controls for one agent turn; raise like @control.
+
+    Since galileo-stack 1.1.565 the guardrail scorers (Prompt Injection, PII,
+    Toxicity, Sexism, Tone; SLM and LLM) only score trace records, so their
+    controls are scoped to step type "trace". The step carries the user's turn
+    as input and, at POST, the final answer as output, both as plain strings:
+    @control(step_type="trace") would send the bound-argument dict, which the
+    Galileo evaluator turns into escaped JSON (history included, non-ASCII as
+    \\uXXXX) before scoring.
+
+    Errors fail closed (RuntimeError), deny raises ControlViolationError and
+    steer raises ControlSteerError, exactly as for @control steps.
+    """
+    agent = agent_control.current_agent()
+    if agent is None:
+        return
+    # Same trace/span as @control so the Galileo bridge attaches the control spans.
+    trace_context = agent_control.get_trace_context_from_provider() or {}
+    result = await agent_control.evaluate_controls(
+        step_name,
+        input=input,
+        output=output,
+        step_type="trace",
+        stage=stage,
+        agent_name=agent.agent_name,
+        trace_id=trace_context.get("trace_id"),
+        span_id=trace_context.get("span_id"),
+    )
+    _handle_evaluation_result(result.model_dump(mode="json"))
 
 
 def _mark_as_agent_control_tool(func: Callable, step_name: str, tool_name: Optional[str] = None) -> str:

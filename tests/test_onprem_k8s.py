@@ -273,6 +273,69 @@ class LlmControlInputTests(unittest.TestCase):
             self.assertNotIn(wording, prompt.lower())
 
 
+class TraceControlTests(unittest.TestCase):
+    """galileo-stack 1.1.565: guardrail scorers only score trace records."""
+
+    def _evaluate(self, result, **kwargs):
+        from agent_control_models import EvaluationResult
+        from helpers import agent_control_helpers as h
+        evaluate = AsyncMock(return_value=EvaluationResult.model_validate(result))
+        with patch.object(h.agent_control, 'current_agent', return_value=MagicMock(agent_name='fixture-agent')), \
+                patch.object(h.agent_control, 'get_trace_context_from_provider', return_value={'trace_id': 't1', 'span_id': 's1'}), \
+                patch.object(h.agent_control, 'evaluate_controls', evaluate):
+            try:
+                asyncio.run(h.evaluate_trace_controls('Healthcare Assistant', **kwargs))
+            finally:
+                self.calls = evaluate.call_args_list
+
+    def test_trace_step_sends_plain_text_and_galileo_trace_context(self):
+        self._evaluate({'is_safe': True, 'confidence': 1.0}, stage='post', input='患者 P001 的资料', output='Answer')
+        (name,), kwargs = self.calls[0]
+        self.assertEqual(name, 'Healthcare Assistant')
+        self.assertEqual(kwargs, {'input': '患者 P001 的资料', 'output': 'Answer', 'step_type': 'trace', 'stage': 'post',
+                                  'agent_name': 'fixture-agent', 'trace_id': 't1', 'span_id': 's1'})
+
+    def test_deny_steer_and_evaluator_errors_raise_like_control(self):
+        from agent_control import ControlSteerError, ControlViolationError
+        match = {'control_id': 5, 'control_name': 'block-prompt-injection', 'action': 'deny',
+                 'result': {'matched': True, 'confidence': 1.0, 'message': 'score 0.99'}}
+        with self.assertRaises(ControlViolationError):
+            self._evaluate({'is_safe': False, 'confidence': 1.0, 'matches': [match]}, stage='pre', input='attack')
+        steer = {**match, 'control_name': 'block-output-pii', 'action': 'steer',
+                 'steering_context': {'message': 'Remove phone number and address from output'}}
+        with self.assertRaises(ControlSteerError) as ctx:
+            self._evaluate({'is_safe': False, 'confidence': 1.0, 'matches': [steer]}, stage='post', input='q', output='a')
+        self.assertEqual(ctx.exception.steering_context, 'Remove phone number and address from output')
+        # e.g. a guardrail control still scoped to LLM steps after the upgrade
+        error = {**match, 'action': 'deny', 'result': {'matched': False, 'confidence': 0.0, 'error': 'x',
+                 'message': 'The evaluator did not return a result for the requested record'}}
+        with self.assertRaisesRegex(RuntimeError, 'did not return a result'):
+            self._evaluate({'is_safe': False, 'confidence': 0.0, 'errors': [error]}, stage='pre', input='q')
+
+    def test_trace_pre_runs_only_before_the_first_model_call_of_a_turn(self):
+        from agent_frameworks.langgraph.agent import turn_has_started
+        call = {'name': 'get_patient_info', 'args': {'patient_id': 'P001'}, 'id': 'c1', 'type': 'tool_call'}
+        history = [HumanMessage(content='Hi'), AIMessage(content='Hello')]
+        turn = history + [HumanMessage(content='Show me data for patient P001.')]
+        self.assertFalse(turn_has_started(turn))
+        self.assertTrue(turn_has_started(turn + [AIMessage(content='', tool_calls=[call])]))
+        self.assertTrue(turn_has_started(turn + [AIMessage(content='', tool_calls=[call]), ToolMessage(content='{}', tool_call_id='c1')]))
+
+    def test_domain_registers_trace_step_with_llm_step_name(self):
+        from helpers.agent_control_helpers import build_agent_control_steps
+        steps = build_agent_control_steps('Healthcare Assistant', ['get_patient_info', 'search_medicine_qa'])
+        self.assertEqual(steps[:2], [{'type': 'trace', 'name': 'Healthcare Assistant'}, {'type': 'llm', 'name': 'Healthcare Assistant'}])
+        self.assertIn({'type': 'tool', 'name': 'retrieval_step'}, steps)
+
+    def test_demo_guardrail_controls_are_trace_scoped(self):
+        spec = importlib.util.spec_from_file_location('setup_demo_controls', ROOT / 'scripts/setup_demo_controls.py')
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        scorer = {'id': 's', 'version_id': 'v', 'label': 'l'}
+        for control, stage in ((module.pii_control(scorer), 'post'), (module.injection_control(scorer, '0.80'), 'pre')):
+            self.assertEqual(control['scope'], {'step_types': ['trace'], 'step_names': ['Healthcare Assistant'], 'stages': [stage]})
+        self.assertEqual(module.sql_control()['scope']['step_types'], ['tool'])
+
+
 class CheckDemoTests(unittest.TestCase):
     def test_preflight_runs_to_missing_secrets_without_crashing(self):
         spec = importlib.util.spec_from_file_location('check_demo', ROOT / 'scripts/check_demo.py')

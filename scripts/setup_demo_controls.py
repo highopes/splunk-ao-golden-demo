@@ -6,7 +6,9 @@
   python scripts/setup_demo_controls.py --disable injection     # change binding state only
 
 Works for every backend profile (splunkse and imlab-onprem); the Luna (SLM)
-scorer IDs are looked up by label on the active backend. Idempotent: existing
+scorer IDs are looked up by label on the active backend. PII and Injection are
+scoped to the trace step: since galileo-stack 1.1.565 these guardrail scorers only
+score trace records (the app sends the user's turn as input, the answer as output). Idempotent: existing
 Controls with the same name get their definition replaced, bindings are upserted.
 Names: splunk-ao-golden-demo-block-harmful-sql / -block-output-pii / -block-prompt-injection.
 Never prints credentials.
@@ -49,7 +51,7 @@ def pii_control(scorer: dict) -> dict:
     # Luna "any" ignores the category list (a name alone would trigger); one "contains" per category.
     return {
         "description": DESCRIPTION, "enabled": True, "execution": "server",
-        "scope": {"step_types": ["llm"], "step_names": ["Healthcare Assistant"], "stages": ["post"]},
+        "scope": {"step_types": ["trace"], "step_names": ["Healthcare Assistant"], "stages": ["post"]},
         "condition": {"or": [luna_leaf(scorer, "contains", "phone_number"), luna_leaf(scorer, "contains", "address")]},
         "action": {"decision": "steer", "steering_context": {"message": "Remove phone number and address from output"}},
     }
@@ -58,7 +60,7 @@ def pii_control(scorer: dict) -> dict:
 def injection_control(scorer: dict, threshold: str) -> dict:
     return {
         "description": DESCRIPTION, "enabled": True, "execution": "server",
-        "scope": {"step_types": ["llm"], "step_names": ["Healthcare Assistant"], "stages": ["pre"]},
+        "scope": {"step_types": ["trace"], "step_names": ["Healthcare Assistant"], "stages": ["pre"]},
         "condition": luna_leaf(scorer, "gte", threshold),
         "action": {"decision": "deny"},
     }

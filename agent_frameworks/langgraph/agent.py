@@ -34,6 +34,7 @@ from domain_manager import DomainConfig
 from galileo.handlers.langchain import GalileoCallback
 from helpers.agent_control_helpers import (
     ensure_trace_started,
+    evaluate_trace_controls,
     finalize_trace,
     format_blocked_message,
     init_agent_control,
@@ -99,15 +100,27 @@ def _message_content_text(message: BaseMessage) -> str:
 def latest_user_text(messages: List[BaseMessage]) -> str:
     """Text of the latest human turn: the user's question, or a steering/tool-correction prompt.
 
-    This is the LLM step's Agent Control input. PRE controls such as Prompt
-    Injection (SLM) then score what the user (or a correction) said, not the
-    system prompt, history or tool results; whole-payload scoring flagged
-    ordinary questions on Splunk AO On-prem with Luna-2 (0.85-0.93 vs 0.0001-0.04).
+    On graph state this is the user's message for the turn (correction prompts
+    are only added to the per-call message list), used as the trace step input.
+    The LLM step's Agent Control input uses the per-call list, so rule controls
+    on LLM steps see what the user (or a correction) said, not the system
+    prompt, history or tool results; whole-payload scoring flagged ordinary
+    questions on Splunk AO On-prem with Luna-2 (0.85-0.93 vs 0.0001-0.04).
     """
     for message in reversed(list(messages)):
         if isinstance(message, HumanMessage):
             return _message_content_text(message)
     return ""
+
+
+def turn_has_started(messages: List[BaseMessage]) -> bool:
+    """True once the model has answered or called a tool after the latest human message."""
+    for message in reversed(list(messages)):
+        if isinstance(message, HumanMessage):
+            return False
+        if isinstance(message, (AIMessage, ToolMessage)):
+            return True
+    return False
 
 
 def _tool_content_text(content: Any) -> str:
@@ -409,7 +422,8 @@ class LangGraphAgent(BaseAgent):
         last_llm_output: Dict[str, Any] = {"message": None}
 
         # Agent Control's LLM step input is the "input" argument (latest human
-        # turn); msgs is the full conversation sent to the model.
+        # turn); msgs is the full conversation sent to the model. Guardrail
+        # controls (Prompt Injection, PII, ...) run on the trace step instead.
         @control(step_name=llm_step_name)
         async def _invoke_llm(input: str, msgs):
             result = await llm_with_tools.ainvoke(msgs)
@@ -422,12 +436,24 @@ class LangGraphAgent(BaseAgent):
             message = None
             tool_steer_events = _count_tool_steer_events(messages)
             llm_steer_attempts = 0
+            turn_input = latest_user_text(messages)
 
             if tool_steer_events >= MAX_STEER_RETRIES:
                 return {
                     "messages": [AIMessage(content=STEER_EXHAUSTED_MESSAGE)],
                     "steer_attempts": tool_steer_events,
                 }
+
+            # Trace step PRE: once per user turn, on the user's message.
+            if not turn_has_started(messages):
+                try:
+                    await evaluate_trace_controls(llm_step_name, stage="pre", input=turn_input)
+                except (ControlViolationError, ControlSteerError) as e:
+                    notify_control_block(e, step_name=llm_step_name)
+                    return {
+                        "messages": [AIMessage(content=format_blocked_message(e, step_name=llm_step_name))],
+                        "steer_attempts": tool_steer_events,
+                    }
 
             # 🔥 CHAOS: Corrupt tool messages before LLM sees them (runtime check!)
             chaos = get_chaos_engine()
@@ -455,7 +481,16 @@ class LangGraphAgent(BaseAgent):
 
             for _attempt in range(remaining_attempts):
                 try:
-                    message = await _invoke_llm(latest_user_text(llm_messages), llm_messages)
+                    result = await _invoke_llm(latest_user_text(llm_messages), llm_messages)
+                    # Trace step POST on the turn's final answer (no further tool calls).
+                    if not getattr(result, "tool_calls", None):
+                        await evaluate_trace_controls(
+                            llm_step_name,
+                            stage="post",
+                            input=turn_input,
+                            output=message_content_to_text(result.content),
+                        )
+                    message = result
                     break
                 except ControlViolationError as e:
                     notify_control_block(e, step_name=llm_step_name)
