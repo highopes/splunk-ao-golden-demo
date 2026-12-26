@@ -221,6 +221,8 @@ PostgreSQL 一般不必停；需要时同样 `scale statefulset/sao-golden-postg
    python3 deploy/k8s/scripts/secrets_tool.py curl-auth | curl -s -o /dev/null -w '%{http_code}\n' -K - http://127.0.0.1:18080/   # 204
    ```
 
+> **`sao-golden-auth` 也被另一个应用 `multi-agent-bank`（仓库 `highopes/galileo-demo`）使用。** 停用认证服务或卸载 Golden Demo 会使它无法访问；修改 Basic Auth 密码会同时对它生效；它在直接插桩时也使用本应用的 AO API Key，轮换时要一并更新。
+
 彻底撤除（**破坏性，需要明确决定**；合成数据可重建，`secrets.toml` 保留，不影响 AO）：
 
 ```bash
